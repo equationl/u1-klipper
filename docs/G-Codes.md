@@ -473,8 +473,16 @@ The following command is available when a
 enabled.
 
 #### SET_FAN_SPEED
-`SET_FAN_SPEED FAN=config_name SPEED=<speed>` This command sets the
-speed of a fan. "speed" must be between 0.0 and 1.0.
+`SET_FAN_SPEED FAN=config_name SPEED=<speed> [MANUAL=<0|1>]` This command
+sets the speed of a fan. "speed" must be between 0.0 and 1.0.
+
+On the Snapmaker U1, automatic requests for the configured
+`aux_cool_fan` are limited to 50% steady-state power. Use
+`SET_FAN_SPEED FAN=cavity_fan SPEED=0.75 MANUAL=1` outside the print
+file to select a 75% manual speed for the current print. The auxiliary
+fan stops when paused and resumes at the latest manual speed. The
+manual setting is cleared when that print ends. The stock kick-start
+pulse is retained.
 
 ### [filament_switch_sensor]
 

@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Install or roll back the U1 auxiliary fan and top-cover fan patches."""
+
+import base64
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import ProxyHandler, build_opener
+from zipfile import BadZipFile, ZipFile
+
+
+EXTRAS = Path('/home/lava/klipper/klippy/extras')
+SERVICE = Path('/etc/init.d/S60klipper')
+PIDFILE = Path('/var/run/klipper.pid')
+VERSION = Path('/etc/VERSION')
+FULL_VERSION = Path('/etc/FULLVERSION')
+SUPPORTED_BUILD = '2.2.0.262_20261207151246'
+OVERLAY_FLAG = Path('/oem/.debug')
+BACKUP_DIR = Path('/userdata/u1-purifier-override')
+TOP_BACKUP_NAME = 'stock-purifier-2.2.0.262.py'
+AUX_MODULE = 'fan_generic.py'
+TOP_MODULE = 'purifier.py'
+MODULE_SHA256 = __MODULE_SHA256__
+IDLE_STATES = {'standby', 'complete', 'cancelled', 'error'}
+OPENER = build_opener(ProxyHandler({}))
+
+
+class DeployError(Exception):
+    pass
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_build():
+    version = VERSION.read_text().strip()
+    build = FULL_VERSION.read_text().strip()
+    print(f'机身固件构建 {build}（V{version}）', flush=True)
+    if version != '2.2.0' or build != SUPPORTED_BUILD:
+        raise DeployError(f'此安装包适用于原厂 U1 固件 {SUPPORTED_BUILD}。')
+    if not os.access(SERVICE, os.X_OK):
+        raise DeployError(f'无法执行原厂 Klipper 服务脚本 {SERVICE}。')
+
+
+def inspect_modules(names, report=False):
+    modules = {}
+    for name in names:
+        target = EXTRAS / name
+        if (target.is_symlink() or target.with_suffix('.so').exists()
+                or any(EXTRAS.glob(f'{target.stem}.*.so'))):
+            raise DeployError(f'{name} 的模块加载路径需要单独核对。')
+        data = target.read_bytes()
+        checksum = digest(data)
+        known_hashes = MODULE_SHA256[name]
+        if checksum not in known_hashes.values():
+            raise DeployError(f'{name} 的 SHA-256 不匹配（{checksum}）。')
+        if report:
+            label = '补丁已安装' if checksum == known_hashes['patched'] else '原厂'
+            print(f'{name}  {label}', flush=True)
+        modules[name] = data
+    return modules
+
+
+def api(path):
+    with OPENER.open('http://127.0.0.1:7125' + path, timeout=3) as response:
+        return json.load(response)['result']
+
+
+def klipper_state():
+    return str(api('/server/info')['klippy_state']).lower()
+
+
+def ensure_idle(rollback=False):
+    state = klipper_state()
+    if rollback and (state in {'error', 'shutdown'}
+                     or state == 'disconnected' and not klipper_process_exists()):
+        return
+    if state != 'ready':
+        raise DeployError(f'Klipper 当前状态为 {state}，请等机器就绪。')
+    result = api('/printer/objects/query?print_stats=state&virtual_sdcard=is_active')
+    status = result['status']
+    job = str(status['print_stats']['state']).lower()
+    if job not in IDLE_STATES or status['virtual_sdcard']['is_active']:
+        raise DeployError(f'当前打印状态为 {job}，请等任务结束后再执行。')
+
+
+def read_pid():
+    try:
+        return int(PIDFILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def klipper_process_exists():
+    pid = read_pid()
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_for_ready(old_pid):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        pid = read_pid()
+        try:
+            if pid and pid != old_pid and klipper_state() == 'ready':
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(2)
+    raise DeployError('未确认新 Klipper 进程就绪，请检查日志或执行回滚。')
+
+
+def stage_file(destination, data, mode, owner=None):
+    with tempfile.NamedTemporaryFile(prefix='.u1-fan-', dir=destination.parent,
+                                     delete=False) as file:
+        staged = Path(file.name)
+        try:
+            if owner is not None:
+                os.fchown(file.fileno(), *owner)
+            os.fchmod(file.fileno(), mode)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    return staged
+
+
+def payloads(variant, names):
+    encoded = b''.join(PAYLOAD.split())
+    with ZipFile(io.BytesIO(base64.b85decode(encoded))) as bundle:
+        modules = {}
+        for name in names:
+            data = bundle.read(f'{variant}/{name}')
+            if digest(data) != MODULE_SHA256[name][variant]:
+                raise DeployError(f'安装包中的 {name} 校验失败。')
+            compile(data, str(EXTRAS / name), 'exec')
+            modules[name] = data
+    return modules
+
+
+def save_top_backup(data):
+    backup = BACKUP_DIR / TOP_BACKUP_NAME
+    if backup.is_symlink():
+        raise DeployError(f'顶盖备份路径需要单独核对：{backup}')
+    if backup.exists():
+        if digest(backup.read_bytes()) != MODULE_SHA256[TOP_MODULE]['stock']:
+            raise DeployError(f'顶盖原厂备份校验失败：{backup}')
+        return
+    staged = stage_file(backup, data, 0o600)
+    try:
+        os.replace(staged, backup)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def service(action):
+    subprocess.run([str(SERVICE), action], check=True, timeout=120)
+
+
+def replace_and_restart(current, pending, rollback):
+    new_files, original_files = {}, {}
+    try:
+        for name, data in pending.items():
+            target = EXTRAS / name
+            attrs = target.stat()
+            mode = stat.S_IMODE(attrs.st_mode)
+            owner = (attrs.st_uid, attrs.st_gid)
+            new_files[name] = stage_file(target, data, mode, owner)
+            original_files[name] = stage_file(target, current[name], mode, owner)
+
+        if inspect_modules(current) != current:
+            raise DeployError('模块在准备过程中发生变化，请重新执行 check。')
+        ensure_idle(rollback)
+        if not rollback:
+            if TOP_MODULE in pending:
+                save_top_backup(current[TOP_MODULE])
+            if not OVERLAY_FLAG.is_file():
+                OVERLAY_FLAG.touch(exist_ok=True)
+
+        old_pid = read_pid()
+        service('stop')
+        written = []
+        try:
+            time.sleep(1)
+            for name, staged in new_files.items():
+                os.replace(staged, EXTRAS / name)
+                written.append(name)
+        except BaseException:
+            for name in reversed(written):
+                os.replace(original_files[name], EXTRAS / name)
+            raise
+        finally:
+            service('start')
+    finally:
+        for staged in (*new_files.values(), *original_files.values()):
+            staged.unlink(missing_ok=True)
+
+    if inspect_modules(pending) != pending:
+        raise DeployError('重启后模块校验失败，请检查机器状态。')
+    wait_for_ready(old_pid)
+
+
+def run(action):
+    if os.geteuid() != 0:
+        raise DeployError('请从打印机的官方 Root/SSH 入口执行。')
+    check_build()
+    names = (AUX_MODULE,) if action == 'rollback-aux' else (AUX_MODULE, TOP_MODULE)
+    rollback = action in {'rollback-aux', 'rollback-all'}
+
+    if action == 'check':
+        current = inspect_modules(names, report=True)
+        if current == payloads('patched', names):
+            print(f'两项补丁已安装。Klipper 当前状态：{klipper_state()}')
+        else:
+            ensure_idle()
+            print('检查通过，可以安装。')
+        return
+
+    desired = payloads('stock' if rollback else 'patched', names)
+    BACKUP_DIR.mkdir(mode=0o700, exist_ok=True)
+    # Share the lock with the original top-cover installer.
+    with (BACKUP_DIR / 'deploy.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = inspect_modules(names, report=True)
+        pending = {name: desired[name] for name in names
+                   if current[name] != desired[name]}
+        if not pending:
+            if klipper_state() != 'ready':
+                raise DeployError('目标文件已在位，请检查当前 Klipper 状态。')
+            print('目标文件已在位，Klipper 已就绪。')
+            return
+        ensure_idle(rollback)
+        replace_and_restart(current, pending, rollback)
+    print('回滚成功，Klipper 已就绪。' if rollback else
+          '安装成功，Klipper 已就绪。', flush=True)
+
+
+PAYLOAD = b'''
+__BASE85_PAYLOAD__
+'''
+
+
+if __name__ == '__main__':
+    actions = {'check', 'install', 'rollback-aux', 'rollback-all'}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        sys.exit('用法: /usr/bin/python3 -B - {check|install|rollback-aux|rollback-all}')
+    try:
+        run(sys.argv[1])
+    except (DeployError, OSError, ValueError, KeyError, BadZipFile,
+            subprocess.SubprocessError) as error:
+        sys.exit(f'操作未完成: {error}')

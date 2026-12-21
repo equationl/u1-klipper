@@ -364,6 +364,14 @@ and might later produce asynchronous messages such as:
 The "header" field in the initial query response is used to describe
 the fields found in later "data" responses.
 
+### control/generic_fan
+
+On Snapmaker U1, pass `fan` as the generic fan name and `S` as an
+integer percentage. For the configured auxiliary cooling fan, a request
+such as `{"id":123,"method":"control/generic_fan","params":
+{"fan":"cavity_fan","S":75}}` sets the manual speed to 75% for the
+current print, with the same priority as `SET_FAN_SPEED` with `MANUAL=1`.
+
 ### control/purifier
 
 This endpoint controls the optional Snapmaker U1 top cover. Pass `fan`

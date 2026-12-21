@@ -1,3 +1,109 @@
+# U1 自定义风扇控制
+
+本分支汇总 U1 顶盖风扇手动优先和辅助散热风扇静音改动。使用经过对应原厂固件校验的 Klipper Python 模块进行安装，可直接配合原厂 Snapmaker Orca 耗材和机型预设使用。
+
+## 修改内容
+
+**顶盖外排风扇和内循环风扇**（[purifier.py](klippy/extras/purifier.py)）
+
+- 打印中手动调整两只风扇中的任意一只后，该风扇优先使用最新手动值。两只风扇各自独立记录，打印任务结束后清除手动设定。
+- 强冷和弱冷均使用固件的冷却模式。当平均仓温达到起始 G-code 所设的 `ALARM_TEMP` 时，外排风扇仍会升到允许的最大功率，温度回落后恢复手动值。持续超温的告警和暂停保护仍生效。
+- 内循环的手动值可以跨冷却、预热和保温模式保留。预热和保温模式的外排风扇按原厂策略关闭。未连接顶盖时保留原厂检测和控制逻辑。
+- 当前源码包含 2.2.0.262 原厂的顶盖连接去抖计数复位及日志改进。
+
+**机身侧面的辅助散热风扇**（[fan_generic.py](klippy/extras/fan_generic.py)）
+
+- 对应 Klipper 的 `cavity_fan` 和 G-code 的 `M106 P2`。自动调速的稳态 PWM 功率上限为 50%，例如切片要求 70% 时实际设为 50%。耗材预设要求 0% 或低于 50% 时，按原设定执行。
+- 打印中通过触屏手动调速可使用 0–100%。后续切片指令、换料和风扇状态恢复均以手动值为准。暂停时停转，继续打印时恢复手动值。任务完成、取消、故障终止或 Klipper 重启后清除该设定。
+- 原厂的短暂起转脉冲照常执行，起转时可能短暂达到 100%。喷头上的主散热风扇仍由切片器控制，其悬垂、桥接和短层冷却策略照常运行。
+
+## 固件兼容性
+
+| 原厂固件版本 | 支持的修改 | 安装脚本 |
+| --- | --- | --- |
+| V2.1.0、V2.1.2 | 顶盖内外循环手动优先 | [u1-purifier-deploy-2.1.x.py](scripts/u1-fan-control/u1-purifier-deploy-2.1.x.py) |
+| 2.2.0.262_20261207151246 | 顶盖手动优先 | [u1-purifier-deploy-2.2.0.262.py](scripts/u1-fan-control/u1-purifier-deploy-2.2.0.262.py) |
+| 2.2.0.262_20261207151246 | 顶盖手动优先和辅助风扇限速、手动优先 | [u1-fans-deploy.py](scripts/u1-fan-control/u1-fans-deploy.py) |
+
+安装器检查固件版本及目标模块的 SHA-256。2.2 版安装器还要求完整构建号匹配。其它构建需要重新基于对应的原厂模块验证后适配。
+
+## 安装
+
+1. 等待打印机空闲，包括结束暂停待恢复的任务。通过机身触屏的「设置 → 设备维护」开启高级模式和 Root 权限，记下 U1 的局域网 IP。
+2. 在电脑终端进入本分支的仓库根目录。下例使用 2.2.0.262 的组合安装脚本，将 IP 换成打印机的实际地址。如只安装顶盖补丁或使用 2.1.x 固件，按上表替换脚本路径。
+
+   ```sh
+   U1_IP=192.168.1.123
+   U1_DEPLOY_SCRIPT=scripts/u1-fan-control/u1-fans-deploy.py
+   ssh -T "root@$U1_IP" '/usr/bin/python3 -B - check' < "$U1_DEPLOY_SCRIPT"
+   ```
+
+3. 使用打印机的 Root SSH 密码登录，看到「检查通过，可以安装」后再运行安装命令。
+
+   ```sh
+   ssh -T "root@$U1_IP" '/usr/bin/python3 -B - install' < "$U1_DEPLOY_SCRIPT"
+   ```
+
+4. 看到「安装成功，Klipper 已就绪」后，可再次执行 `check` 核对已安装的模块。安装器会通过原厂 `S60klipper` 服务重启 Klipper。组合安装支持直接覆盖已安装同版顶盖补丁的环境，匹配的顶盖模块会被跳过。
+
+安装器将修改写入系统覆盖层，并用 `/oem/.debug` 使其在普通重启后保留。升级原厂系统固件可能清除覆盖层。升级后先运行匹配新固件版本的 `check` 再安装。
+
+## 使用
+
+在打印过程中直接从触屏手调相应风扇即可。顶盖的内循环和外排也可以通过 Klipper 控制台设置，`SPEED` 范围为 0 到 1。
+
+```gcode
+SET_PURIFIER FAN=exhaust SPEED=0.25
+SET_PURIFIER FAN=inner SPEED=0.30
+```
+
+辅助风扇可在需要更大风量时手调到 70% 或其它值。例如下方命令可在 Fluidd 控制台建立本次打印的 75% 手动优先值。Fluidd 的原有风扇滑块发送普通 `SET_FAN_SPEED` 命令，因此如需手动优先请通过触屏或该显式命令操作。
+
+```gcode
+SET_FAN_SPEED FAN=cavity_fan SPEED=0.75 MANUAL=1
+```
+
+断电续打或 Klipper 重启后，辅助风扇会从自动限速开始，可重新手调。降低 PLA 等耗材的侧向冷却风量可能影响长桥和陡悬垂，可以用相同 G-code 对比自动 50% 与手动 70% 的成品。
+
+## 回滚
+
+打印机空闲时，用组合安装脚本单独恢复辅助风扇到原厂逻辑，并保留顶盖补丁。
+
+```sh
+ssh -T "root@$U1_IP" '/usr/bin/python3 -B - rollback-aux' < scripts/u1-fan-control/u1-fans-deploy.py
+```
+
+如需将两个模块都恢复为原厂版本，运行以下命令。
+
+```sh
+ssh -T "root@$U1_IP" '/usr/bin/python3 -B - rollback-all' < scripts/u1-fan-control/u1-fans-deploy.py
+```
+
+使用顶盖专用安装脚本时，通过同一个脚本执行 `rollback`。
+
+```sh
+ssh -T "root@$U1_IP" '/usr/bin/python3 -B - rollback' < "$U1_DEPLOY_SCRIPT"
+```
+
+看到「回滚成功，Klipper 已就绪」表示恢复完成。`/oem/.debug` 管理整个系统覆盖层，单模块回滚通过各自的安装脚本执行。
+
+## 重新打包和测试
+
+组合安装器包含经过校验的 2.2.0.262 原厂模块，打包脚本使用这些原始文件作为基线，生成针对本分支源码的两个补丁、独立安装脚本和 ZIP。
+
+```sh
+python3 scripts/u1-fan-control/build_package.py
+```
+
+输出位于 `out/u1-fan-control/`。可在 Python 3.11 或更高版本的本地环境下运行已有的风扇和安装器模拟测试。
+
+```sh
+python3 -B -m unittest discover -s scripts/u1-fan-control -p 'test_*.py'
+```
+
+这些测试用于验证手动优先、高温保护、辅助风扇限幅、起转、暂停恢复、版本与哈希校验及组合补丁的安装和回滚。实际噪声与打印质量以装机对照结果为准。
+
+---
 
 #  Klipper for Snapmaker U1
 
