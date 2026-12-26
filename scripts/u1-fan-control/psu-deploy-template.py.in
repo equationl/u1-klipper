@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Install or remove the persistent U1 PSU fan profile on stock 2.2.0.262."""
+
+import argparse
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Optional
+from urllib.request import ProxyHandler, build_opener
+
+
+SUPPORTED_BUILD = '2.2.0.262_20261207151246'
+STOCK_SHA256 = '9e176ba607a12e4b7c744966a84ed5228faa6b2ca4f81d44c9b9874dde9302cb'
+FULL_VERSION = Path('/etc/FULLVERSION')
+LAVA = Path('/home/lava')
+CONFIG_DIR = LAVA / 'printer_data/config'
+ORIGIN_CONFIG = LAVA / 'origin_printer_data/config'
+PRINT_CONFIGS = ('printer.cfg', 'printer_v2.cfg')
+EXTRAS = LAVA / 'klipper/klippy/extras'
+HEATER = EXTRAS / 'heater_fan.py'
+PLUGIN = EXTRAS / 'u1_psu_fan.py'
+SERVICE = Path('/etc/init.d/S60klipper')
+PIDFILE = Path('/var/run/klipper.pid')
+OVERLAY_FLAG = Path('/oem/.debug')
+DATA = Path('/userdata/u1-psu-fan')
+STATE = DATA / 'state/mode'
+BACKUP_DIR = DATA / 'backups'
+LOCK = Path('/userdata/u1-purifier-override/deploy.lock')
+API = build_opener(ProxyHandler({}))
+IDLE_STATES = {'standby', 'complete', 'cancelled', 'error'}
+BUSY_QUERY = '/printer/objects/query?print_stats=state&virtual_sdcard=is_active'
+
+PLUGIN_SOURCE = __PLUGIN_SOURCE__
+
+BEGIN = b'# BEGIN U1 PSU FAN PROFILE'
+END = b'# END U1 PSU FAN PROFILE'
+SAVE_CONFIG = b'#*# <---------------------- SAVE_CONFIG ---------------------->'
+MANAGED_CONFIG = b'''
+# BEGIN U1 PSU FAN PROFILE
+[u1_psu_fan]
+state_file: /userdata/u1-psu-fan/state/mode
+
+[gcode_macro PSU_FAN_QUIET]
+description: Enable and save the quiet PSU fan profile
+gcode:
+    SET_PSU_FAN_MODE MODE=QUIET
+
+[gcode_macro PSU_FAN_STOCK]
+description: Restore and save the stock PSU fan profile
+gcode:
+    SET_PSU_FAN_MODE MODE=STOCK
+# END U1 PSU FAN PROFILE
+
+'''
+
+READY = b'        self.heaters = [pheaters.lookup_heater(n) for n in self.heater_names]\n'
+READY_WITH_PROFILE = READY + b'''        self.psu_fan_profile = None
+        if self.fan_name == 'power_fan':
+            self.psu_fan_profile = self.printer.lookup_object('u1_psu_fan', None)
+'''
+SPEED = b'        if speed != self.last_speed:\n'
+SPEED_WITH_PROFILE = b'''        if self.psu_fan_profile is not None:
+            speed = self.psu_fan_profile.select_speed(eventtime, self.heaters, speed)
+
+''' + SPEED
+
+
+class DeployError(Exception):
+    pass
+
+
+def read_regular(path):
+    if path.is_symlink() or path.exists() and not path.is_file():
+        raise DeployError(f'检查文件路径后再继续：{path}')
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def sync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data, permissions=0o600, owner=None):
+    if data is None:
+        path.unlink(missing_ok=True)
+        sync_dir(path.parent)
+        return
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.psu-fan-',
+                                         delete=False) as stream:
+            pending = Path(stream.name)
+            if owner is not None:
+                os.fchown(stream.fileno(), *owner)
+            os.fchmod(stream.fileno(), permissions)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, path)
+        sync_dir(path.parent)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+@dataclass
+class Change:
+    path: Path
+    before: Optional[bytes]
+    after: Optional[bytes]
+    permissions: int
+    owner: tuple
+
+    @classmethod
+    def for_file(cls, path, before, after):
+        attrs = path.stat() if before is not None else HEATER.stat()
+        return cls(path, before, after, stat.S_IMODE(attrs.st_mode),
+                   (attrs.st_uid, attrs.st_gid))
+
+    def write(self, data):
+        write_file(self.path, data, self.permissions, self.owner)
+
+
+def heater_versions(data):
+    if data is None:
+        raise DeployError('未找到可校验的原厂 heater_fan.py。')
+    stock = data.replace(READY_WITH_PROFILE, READY, 1).replace(SPEED_WITH_PROFILE, SPEED, 1)
+    if hashlib.sha256(stock).hexdigest() != STOCK_SHA256:
+        raise DeployError('heater_fan.py 与支持的原厂源码及本补丁均不匹配。')
+    patched = stock.replace(READY, READY_WITH_PROFILE, 1).replace(SPEED, SPEED_WITH_PROFILE, 1)
+    if data not in (stock, patched):
+        raise DeployError('heater_fan.py 含有无法确认的改动。')
+    compile(patched, str(HEATER), 'exec')
+    return stock, patched
+
+
+def edit_config(data, installing):
+    if BEGIN in data or END in data:
+        before, _, remainder = data.partition(BEGIN)
+        block, _, after = remainder.partition(END)
+        if (data.count(BEGIN) != 1 or data.count(END) != 1
+                or BEGIN + block + END != MANAGED_CONFIG.strip(b'\n')):
+            raise DeployError('发现被修改过的电源风扇配置块，请先核对。')
+        if installing:
+            return data
+        # SAVE_CONFIG can normalize the blank lines outside the managed block.
+        if before.endswith(b'\n'):
+            before = before[:-1]
+        if after.startswith(b'\n\n'):
+            after = after[2:]
+        elif after.startswith(b'\n'):
+            after = after[1:]
+        if after and not before.endswith(b'\n'):
+            before += b'\n'
+        return before + after
+    if not installing:
+        return data
+    for name in (b'u1_psu_fan', b'gcode_macro psu_fan_quiet', b'gcode_macro psu_fan_stock'):
+        if b'[' + name + b']' in data.lower():
+            raise DeployError('配置中已存在同名的电源风扇模块或宏。')
+    current, marker, saved = data.partition(SAVE_CONFIG)
+    return current + MANAGED_CONFIG + marker + saved
+
+
+def api(route):
+    with API.open('http://127.0.0.1:7125' + route, timeout=3) as response:
+        return json.load(response)['result']
+
+
+def printer_busy():
+    status = api(BUSY_QUERY)['status']
+    return (status['print_stats']['state'] not in IDLE_STATES
+            or status['virtual_sdcard']['is_active'])
+
+
+def ensure_idle(rollback):
+    state = api('/server/info')['klippy_state']
+    if state == 'ready':
+        if printer_busy():
+            raise DeployError('当前有打印任务，请等任务结束且机器空闲后再执行。')
+        return
+    if rollback and state in {'error', 'shutdown', 'disconnected'}:
+        if state != 'disconnected' or not klipper_process_exists():
+            return
+    raise DeployError(f'请等 Klipper 就绪后再执行（当前 {state}）。')
+
+
+def active_config():
+    path = Path(api('/printer/info')['config_file'])
+    if path.parent != CONFIG_DIR or path.name not in PRINT_CONFIGS:
+        raise DeployError(f'当前 Klipper 配置路径需要单独核对：{path}')
+    return path
+
+
+def check_stock_policy(installed):
+    settings = api('/printer/objects/query?configfile=settings')['status']['configfile']['settings']
+    fan = settings.get('heater_fan power_fan', {})
+    if (fan.get('temp_speed_table') != [[9999, 260, 1, 3, 1], [9999, 45, 1, 1, 0.6]]
+            or fan.get('heater') != ['extruder', 'extruder1', 'extruder2', 'extruder3']
+            or fan.get('external_temp_sensor') or fan.get('max_power', 1) != 1
+            or fan.get('min_speed', 0) or fan.get('off_below', 0)):
+        raise DeployError('电源风扇当前有额外调速设置。请先核对，以便原厂按钮恢复正确策略。')
+    names = {'u1_psu_fan', 'gcode_macro psu_fan_quiet', 'gcode_macro psu_fan_stock'}
+    if not installed and names.intersection(name.lower() for name in settings):
+        raise DeployError('已加载同名模块或宏，请先核对来源。')
+
+
+def plan(installing):
+    if any(EXTRAS.glob('heater_fan*.so')):
+        raise DeployError('未找到可校验的原厂 heater_fan.py。')
+    before_heater = read_regular(HEATER)
+    stock, patched = heater_versions(before_heater)
+    before_plugin = read_regular(PLUGIN)
+    if before_plugin not in (None, PLUGIN_SOURCE):
+        raise DeployError('已有其他版本的 u1_psu_fan.py，请先核对。')
+    compile(PLUGIN_SOURCE, str(PLUGIN), 'exec')
+
+    changes = []
+    if installing:
+        live = active_config()
+        configs = [ORIGIN_CONFIG / live.name, live]
+        for path in configs:
+            if not path.is_file():
+                raise DeployError(f'找不到 Klipper 配置：{path}')
+        check_stock_policy(BEGIN in read_regular(live))
+        changes.extend((Change.for_file(PLUGIN, before_plugin, PLUGIN_SOURCE),
+                        Change.for_file(HEATER, before_heater, patched)))
+    else:
+        configs = [directory / name for directory in (CONFIG_DIR, ORIGIN_CONFIG)
+                   for name in PRINT_CONFIGS]
+
+    for path in configs:
+        data = read_regular(path)
+        if data is not None:
+            changed = edit_config(data, installing)
+            changes.append(Change.for_file(path, data, changed))
+
+    if not installing:
+        changes.extend((Change.for_file(HEATER, before_heater, stock),
+                        Change.for_file(PLUGIN, before_plugin, None)))
+    return [change for change in changes if change.before != change.after]
+
+
+def prepare_install(changes):
+    if DATA.is_symlink() or not DATA.is_dir():
+        raise DeployError('电源风扇补丁目录异常。')
+    # The SSH user's umask may create DATA without the traverse bit for lava.
+    # Only the state subdirectory is writable by the Klipper service account.
+    DATA.chmod(0o711)
+    BACKUP_DIR.mkdir(mode=0o700, exist_ok=True)
+    for change in changes:
+        if change.before is None:
+            continue
+        prefix = 'origin-' if change.path.parent == ORIGIN_CONFIG else 'before-'
+        backup = BACKUP_DIR / (prefix + change.path.name)
+        write_file(backup, change.before)
+
+    lava = pwd.getpwnam('lava')
+    owner = (lava.pw_uid, lava.pw_gid)
+    STATE.parent.mkdir(mode=0o700, exist_ok=True)
+    if STATE.parent.is_symlink() or not STATE.parent.is_dir():
+        raise DeployError('电源风扇策略保存目录异常。')
+    os.chown(STATE.parent, *owner)
+    os.chmod(STATE.parent, 0o700)
+    if read_regular(STATE) is None:
+        first_enable = any(change.path.parent == CONFIG_DIR and BEGIN not in change.before
+                           for change in changes)
+        write_file(STATE, b'quiet\n' if first_enable else b'stock\n', owner=owner)
+        sync_dir(DATA)
+    else:
+        os.chown(STATE, *owner)
+        STATE.chmod(0o600)
+    if not OVERLAY_FLAG.is_file():
+        write_file(OVERLAY_FLAG, b'', permissions=0o644)
+
+
+def read_pid():
+    try:
+        return int(PIDFILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def klipper_process_exists():
+    pid = read_pid()
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def service(action):
+    subprocess.run([str(SERVICE), action], check=True, timeout=45)
+
+
+def wait_ready(previous_pid):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        pid = read_pid()
+        if pid and pid != previous_pid:
+            try:
+                info = api('/printer/info')
+            except (OSError, KeyError, ValueError):
+                pass
+            else:
+                state = info['state']
+                if state == 'ready':
+                    return
+                if state in {'error', 'shutdown'}:
+                    raise DeployError(info.get('state_message', f'Klipper {state}'))
+        time.sleep(1)
+    raise DeployError('未确认 Klipper 重新就绪。')
+
+
+def verify_active(installing):
+    help_text = api('/printer/gcode/help')
+    names = {'SET_PSU_FAN_MODE', 'PSU_FAN_QUIET', 'PSU_FAN_STOCK'}
+    if not installing:
+        if names.intersection(help_text):
+            raise DeployError('回滚后仍检测到电源风扇宏。')
+        return
+    if not names.issubset(help_text):
+        raise DeployError('Klipper 未加载电源风扇命令。')
+    result = api('/printer/objects/query?u1_psu_fan=mode')['status']
+    mode = result.get('u1_psu_fan', {}).get('mode')
+    saved = read_regular(STATE)
+    expected = 'quiet' if saved and saved.strip() == b'quiet' else 'stock'
+    if mode != expected:
+        raise DeployError(f'运行中的电源风扇模式 {mode!r} 与保存值 {expected!r} 不匹配。')
+    print(f'运行中的电源风扇策略 {mode.upper()}。', flush=True)
+
+
+def deploy(changes, installing):
+    ensure_idle(rollback=not installing)
+    for change in changes:
+        if read_regular(change.path) != change.before:
+            raise DeployError(f'配置或模块在检查后发生变化：{change.path}')
+    old_pid = read_pid()
+    applied = []
+    started = False
+    try:
+        service('stop')
+        time.sleep(1)
+        for change in changes:
+            applied.append(change)
+            change.write(change.after)
+        started = True
+        service('start')
+        wait_ready(old_pid)
+        verify_active(installing)
+    except (DeployError, OSError, KeyError, ValueError, subprocess.SubprocessError,
+            KeyboardInterrupt) as error:
+        try:
+            failed_pid = read_pid()
+            if started:
+                if api('/server/info')['klippy_state'] == 'ready' and printer_busy():
+                    raise DeployError('当前正在打印，已暂停自动恢复。')
+                service('stop')
+                time.sleep(1)
+            for change in reversed(applied):
+                change.write(change.before)
+            service('start')
+            wait_ready(failed_pid)
+        except (DeployError, OSError, KeyError, ValueError, subprocess.SubprocessError) as recovery_error:
+            raise DeployError(f'{error}\n自动恢复未确认完成：{recovery_error}') from error
+        raise DeployError(f'{error}\n已恢复更改前的文件，Klipper 已就绪。') from error
+
+
+def main(action):
+    version = FULL_VERSION.read_text().strip()
+    if version != SUPPORTED_BUILD:
+        raise DeployError(f'此安装器仅支持 {SUPPORTED_BUILD}，当前为 {version}。')
+    if not os.access(SERVICE, os.X_OK):
+        raise DeployError('找不到原厂 Klipper 服务脚本。')
+    if action == 'check':
+        pending = plan(installing=True)
+        print('构建和原厂电源风扇策略核对通过。')
+        if printer_busy():
+            print('当前有打印任务，安装需等任务结束。')
+        elif pending:
+            print('当前空闲，可以安装。')
+        else:
+            verify_active(installing=True)
+            print('补丁已就绪。')
+        return
+    if os.geteuid() != 0:
+        raise DeployError('请通过打印机的 Root SSH 执行安装或回滚。')
+    installing = action == 'install'
+    ensure_idle(rollback=not installing)
+    DATA.mkdir(mode=0o755, exist_ok=True)
+    LOCK.parent.mkdir(mode=0o700, exist_ok=True)
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        changes = plan(installing)
+        if installing:
+            prepare_install(changes)
+        if changes:
+            deploy(changes, installing)
+        else:
+            verify_active(installing)
+    print('安装完成。' if installing else '已移除电源风扇补丁。', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('check', 'install', 'rollback'))
+    args = parser.parse_args()
+    try:
+        main(args.action)
+    except (DeployError, OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f'操作未完成：{exc}')

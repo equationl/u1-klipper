@@ -71,6 +71,9 @@ class PrinterHeaterFan:
     def handle_ready(self):
         pheaters = self.printer.lookup_object('heaters')
         self.heaters = [pheaters.lookup_heater(n) for n in self.heater_names]
+        self.psu_fan_profile = None
+        if self.fan_name == 'power_fan':
+            self.psu_fan_profile = self.printer.lookup_object('u1_psu_fan', None)
         reactor = self.printer.get_reactor()
         self.fan_timer = reactor.register_timer(self.callback, reactor.monotonic()+PIN_MIN_TIME)
     def get_status(self, eventtime):
@@ -173,6 +176,9 @@ class PrinterHeaterFan:
                     self.external_temp_in_guard_mode = False
                 else:
                     speed = self.external_temp_guard_fan_speed
+
+        if self.psu_fan_profile is not None:
+            speed = self.psu_fan_profile.select_speed(eventtime, self.heaters, speed)
 
         if speed != self.last_speed:
             self.last_speed = speed
